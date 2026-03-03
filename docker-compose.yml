@@ -33,5 +33,21 @@ services:
       - redis
     restart: unless-stopped
 
+  payment-service:
+    image: research/payment-service:latest
+    ports:
+      - "8003:8000"
+    environment:
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - CONFIGURATOR_URL=http://configurator:8000
+      - ENV_FILE_PATH=/app/.env
+    volumes:
+      - ./.env:/app/.env:ro
+    depends_on:
+      - redis
+      - configurator
+    restart: unless-stopped
+
 volumes:
   redis_data:
