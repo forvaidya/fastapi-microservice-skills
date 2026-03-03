@@ -77,10 +77,18 @@ async def load_env_to_redis():
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # ── BOOT ──────────────────────────────────────────────
+    logger.info("[configurator] Boot starting...")
     await load_env_to_redis()
     await load_seed_rules()
-    yield
+    logger.info("[configurator] Boot complete. Ready to serve rules.")
+
+    yield  # service is live here
+
+    # ── SHUTDOWN ───────────────────────────────────────────
+    logger.info("[configurator] Shutdown starting...")
     await redis_client.close()
+    logger.info("[configurator] Shutdown complete. Redis connection closed.")
 
 
 app = FastAPI(title="Configurator", lifespan=lifespan, docs_url="/swagger", redoc_url="/redoc")

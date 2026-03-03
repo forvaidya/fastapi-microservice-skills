@@ -86,17 +86,34 @@ async def action_refund_payment(payment_id: str, amount: float, reason: str = "c
 # ─────────────────────────────────────────────
 
 async def reload_rules():
-    """Fetch latest rules from configurator and update in-memory cache."""
+    """Fetch latest rules from configurator and update in-memory cache.
+
+    Fetches both:
+    1. Service-scoped rules (for this service only)
+    2. Global rules (for all services, service='*')
+    """
     global _rules_cache
     try:
         async with httpx.AsyncClient() as client:
-            response = await client.get(
+            # Fetch service-scoped rules
+            response_service = await client.get(
                 f"{CONFIGURATOR_URL}/rules/{SERVICE_NAME}",
                 timeout=5.0
             )
-            response.raise_for_status()
-            _rules_cache = response.json()
-            logger.info(f"Rules cache updated: {len(_rules_cache)} rule(s) loaded")
+            response_service.raise_for_status()
+            service_rules = response_service.json()
+
+            # Fetch global rules (service='*')
+            response_global = await client.get(
+                f"{CONFIGURATOR_URL}/rules/*",
+                timeout=5.0
+            )
+            response_global.raise_for_status()
+            global_rules = response_global.json()
+
+            # Combine both: service rules + global rules
+            _rules_cache = service_rules + global_rules
+            logger.info(f"Rules cache updated: {len(service_rules)} service + {len(global_rules)} global = {len(_rules_cache)} total rule(s) loaded")
     except Exception as e:
         logger.warning(f"Could not fetch rules from configurator: {e}")
 
@@ -142,15 +159,22 @@ def _patch_cache(event: str, rule: dict):
 
 async def watch_rule_changes():
     """
-    Subscribe to Redis pub/sub channel.
+    Subscribe to Redis pub/sub channels.
     When configurator pushes a change, patch the local cache directly
     from the embedded rule — zero HTTP calls needed.
+
+    Subscribes to TWO channels:
+    1. Service-scoped changes: rules:{SERVICE_NAME}:changes
+    2. Global changes: rules:*:changes
     """
-    channel = f"rules:{SERVICE_NAME}:changes"
+    service_channel = f"rules:{SERVICE_NAME}:changes"
+    global_channel = "rules:*:changes"
+
     pubsub_client = redis.Redis(host=REDIS_HOST, port=REDIS_PORT, decode_responses=True)
     pubsub = pubsub_client.pubsub()
-    await pubsub.subscribe(channel)
-    logger.info(f"Subscribed to '{channel}' (TCP socket open, waiting for push)")
+
+    await pubsub.subscribe(service_channel, global_channel)
+    logger.info(f"Subscribed to '{service_channel}' and '{global_channel}' (TCP socket open, waiting for push)")
 
     try:
         async for message in pubsub.listen():
@@ -158,27 +182,38 @@ async def watch_rule_changes():
                 data = json.loads(message["data"])
                 event = data["event"]
                 rule = data["rule"]
-                logger.info(f"Rule change received: {event} → '{rule.get('name')}'")
+                channel = message.get("channel", "unknown")
+                scope = "global" if channel == global_channel else "service"
+                logger.info(f"Rule change received ({scope}): {event} → '{rule.get('name')}'")
                 _patch_cache(event, rule)
     except asyncio.CancelledError:
         logger.info("Rule watcher shutting down.")
     finally:
-        await pubsub.unsubscribe(channel)
+        await pubsub.unsubscribe(service_channel, global_channel)
         await pubsub_client.close()
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    logger.info(f"Starting {SERVICE_NAME}...")
-    # Load rules into cache
+    # ── BOOT ──────────────────────────────────────────────
+    logger.info(f"[{SERVICE_NAME}] Boot starting...")
     await reload_rules()
-    # Run boot-time rules
     await fetch_and_run_rules(event="system_boot")
-    # Start background watcher for rule changes
     watcher_task = asyncio.create_task(watch_rule_changes())
-    yield
+    logger.info(f"[{SERVICE_NAME}] Boot complete. {len(_rules_cache)} rule(s) active.")
+    
+    yield  # service is live here
+    
+    # ── SHUTDOWN ───────────────────────────────────────────
+    logger.info(f"[{SERVICE_NAME}] Shutdown starting...")
+    await fetch_and_run_rules(event="system_shutdown")
     watcher_task.cancel()
+    try:
+        await watcher_task
+    except asyncio.CancelledError:
+        pass
     await redis_client.close()
+    logger.info(f"[{SERVICE_NAME}] Shutdown complete.")
 
 
 app = FastAPI(title="Payment Service", lifespan=lifespan)
