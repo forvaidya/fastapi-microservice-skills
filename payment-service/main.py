@@ -119,20 +119,47 @@ async def fetch_and_run_rules(event: str, context: dict = {}):
             logger.error(f"Error executing rule '{rule.get('name')}': {e}")
 
 
+def _patch_cache(event: str, rule: dict):
+    """
+    Patch the in-memory rules cache directly from pub/sub message.
+    No HTTP call needed — the full rule is embedded in the notification.
+    """
+    global _rules_cache
+    name = rule.get("name")
+
+    if event == "rule_created":
+        _rules_cache.append(rule)
+        logger.info(f"Cache: added rule '{name}' ({len(_rules_cache)} total)")
+
+    elif event == "rule_updated":
+        _rules_cache = [r if r["name"] != name else rule for r in _rules_cache]
+        logger.info(f"Cache: updated rule '{name}'")
+
+    elif event == "rule_deleted":
+        _rules_cache = [r for r in _rules_cache if r["name"] != name]
+        logger.info(f"Cache: removed rule '{name}' ({len(_rules_cache)} remaining)")
+
+
 async def watch_rule_changes():
-    """Subscribe to Redis pub/sub and reload rules when configurator pushes changes."""
+    """
+    Subscribe to Redis pub/sub channel.
+    When configurator pushes a change, patch the local cache directly
+    from the embedded rule — zero HTTP calls needed.
+    """
     channel = f"rules:{SERVICE_NAME}:changes"
     pubsub_client = redis.Redis(host=REDIS_HOST, port=REDIS_PORT, decode_responses=True)
     pubsub = pubsub_client.pubsub()
     await pubsub.subscribe(channel)
-    logger.info(f"Subscribed to rule change notifications on '{channel}'")
+    logger.info(f"Subscribed to '{channel}' (TCP socket open, waiting for push)")
 
     try:
         async for message in pubsub.listen():
             if message["type"] == "message":
                 data = json.loads(message["data"])
-                logger.info(f"Rule change received: {data['event']} → '{data['rule']}'")
-                await reload_rules()
+                event = data["event"]
+                rule = data["rule"]
+                logger.info(f"Rule change received: {event} → '{rule.get('name')}'")
+                _patch_cache(event, rule)
     except asyncio.CancelledError:
         logger.info("Rule watcher shutting down.")
     finally:

@@ -164,12 +164,12 @@ async def get_rule(service: str, name: str):
     return json.loads(rule_str)
 
 
-async def notify_service(service: str, event: str, rule_name: str):
-    """Publish a rule change notification to the service's pub/sub channel."""
+async def notify_service(service: str, event: str, rule: Dict[str, Any]):
+    """Publish a rule change notification with the full rule embedded."""
     channel = f"rules:{service}:changes"
-    message = json.dumps({"event": event, "service": service, "rule": rule_name})
+    message = json.dumps({"event": event, "service": service, "rule": rule})
     await redis_client.publish(channel, message)
-    logger.info(f"Published rule change to '{channel}': {event} → {rule_name}")
+    logger.info(f"Published '{event}' on '{channel}' for rule '{rule.get('name')}'")
 
 
 @app.post("/rules/{service}")
@@ -188,7 +188,7 @@ async def create_rule(service: str, rule: Dict[str, Any]):
 
     await redis_client.set(key, json.dumps(rule))
     await redis_client.sadd(f"rules:{service}", name)
-    await notify_service(service, "rule_created", name)
+    await notify_service(service, "rule_created", rule)
     return {"status": "created", "service": service, **rule}
 
 
@@ -214,7 +214,7 @@ async def upsert_rule(service: str, name: str, rule: Dict[str, Any]):
 
     await redis_client.set(key, json.dumps(rule))
     await redis_client.sadd(f"rules:{service}", name)
-    await notify_service(service, f"rule_{status}", name)
+    await notify_service(service, f"rule_{status}", rule)
     return {"status": status, "service": service, **rule}
 
 
@@ -222,11 +222,13 @@ async def upsert_rule(service: str, name: str, rule: Dict[str, Any]):
 async def delete_rule(service: str, name: str):
     """Delete a rule by service and name."""
     key = f"rule:{service}:{name}"
-    existing = await redis_client.get(key)
-    if not existing:
+    existing_str = await redis_client.get(key)
+    if not existing_str:
         raise HTTPException(status_code=404, detail=f"Rule '{name}' not found for service '{service}'")
 
+    existing = json.loads(existing_str)
     await redis_client.delete(key)
     await redis_client.srem(f"rules:{service}", name)
-    await notify_service(service, "rule_deleted", name)
+    # Pass the full rule so subscribers know which rule was deleted
+    await notify_service(service, "rule_deleted", existing)
     return {"status": "deleted", "service": service, "name": name}
