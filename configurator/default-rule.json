@@ -1,0 +1,7 @@
+{
+  "name": "system_boot_alert",
+  "description": "Post the system booted message to telegram and slack",
+  "condition": "event == 'system_boot'",
+  "action": "send-alerts",
+  "message": "Neo-Stack Booted"
+}

@@ -1,0 +1,31 @@
+# Explicitly ignore sensitive files
+.env
+.build-deploy.env
+
+# Ignore CSV files
+*.csv
+
+# Ignore logs and temp files
+*.log
+*.tmp
+*.bak
+__pycache__/
+*.pyc
+.DS_Store
+
+
+
+# Ignore node_modules and dependencies
+node_modules/
+venv/
+env/
+.venv/
+
+response_*.json
+
+server-code/docker-compose.local.yml
+check_s3_pnl.py
+
+# Local ops scripts
+set_dte.sh
+set_expiry.sh
