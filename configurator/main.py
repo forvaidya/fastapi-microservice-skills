@@ -4,9 +4,12 @@ import logging
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
-from dotenv import dotenv_values
+from dotenv import dotenv_values, load_dotenv
 from typing import Optional, Dict, Any
 import redis.asyncio as redis
+
+# Load .env into os.environ so os.getenv() works for shared libs (e.g., alerts)
+load_dotenv(os.getenv("ENV_FILE_PATH", ".env"))
 
 try:
     from alerts.client import send_alert
@@ -59,8 +62,10 @@ async def load_initial_docs():
             
             # Fire alert if this is a boot-alert doc
             if doc.get("action") == "send-alerts" and ALERTS_AVAILABLE:
-                msg = doc.get("message", "System booted")
-                await send_alert(msg)
+                params = doc.get("params", {})
+                msg = params.get("message", "System booted")
+                channels = params.get("channels", None)
+                await send_alert(msg, channels)
                 logger.info(f"Boot alert sent: {msg}")
         else:
             logger.info(f"Initial document '{doc['name']}' already exists with ID {existing_id}")

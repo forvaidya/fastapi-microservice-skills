@@ -1,7 +1,14 @@
 {
   "name": "system_boot_alert",
-  "description": "Post the system booted message to telegram and slack",
+  "description": "Send boot message to Telegram and Slack when system starts",
+  "service": "configurator",
+  "trigger": {
+    "event": "system_boot"
+  },
   "condition": "event == 'system_boot'",
   "action": "send-alerts",
-  "message": "Neo-Stack Booted"
+  "params": {
+    "message": "Neo-Stack Booted",
+    "channels": ["telegram", "slack"]
+  }
 }
