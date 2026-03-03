@@ -11,123 +11,106 @@ import redis.asyncio as redis
 # Load .env into os.environ so os.getenv() works for shared libs (e.g., alerts)
 load_dotenv(os.getenv("ENV_FILE_PATH", ".env"))
 
-try:
-    from alerts.client import send_alert
-    ALERTS_AVAILABLE = True
-except ImportError:
-    ALERTS_AVAILABLE = False
-    logging.getLogger(__name__).warning("alerts library not available; alert sending disabled")
-
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 REDIS_HOST = os.getenv("REDIS_HOST", "localhost")
 REDIS_PORT = int(os.getenv("REDIS_PORT", 6379))
 
-# Initialize async Redis client
 redis_client = redis.Redis(host=REDIS_HOST, port=REDIS_PORT, decode_responses=True)
 
-async def load_initial_docs():
-    initial_docs = []
+
+async def load_seed_rules():
+    """Load default-rule.json as seed data into Redis on first boot."""
     default_rule_path = os.getenv("DEFAULT_RULE_PATH", "default-rule.json")
-    
-    if os.path.exists(default_rule_path):
-        try:
-            with open(default_rule_path, "r") as f:
-                initial_docs.append(json.load(f))
-        except Exception as e:
-            logger.error(f"Error reading {default_rule_path}: {e}")
+
+    if not os.path.exists(default_rule_path):
+        logger.warning(f"Seed rule file '{default_rule_path}' not found. Skipping.")
+        return
+
+    try:
+        with open(default_rule_path, "r") as f:
+            rule = json.load(f)
+    except Exception as e:
+        logger.error(f"Error reading {default_rule_path}: {e}")
+        return
+
+    service = rule.get("service")
+    name = rule.get("name")
+
+    if not service or not name:
+        logger.error("Seed rule must have 'service' and 'name' fields.")
+        return
+
+    key = f"rule:{service}:{name}"
+    existing = await redis_client.get(key)
+    if not existing:
+        await redis_client.set(key, json.dumps(rule))
+        await redis_client.sadd(f"rules:{service}", name)
+        logger.info(f"Seeded rule '{name}' for service '{service}'")
     else:
-        logger.warning(f"Default rule file {default_rule_path} not found.")
-        # Fallback to hardcoded if not found
-        initial_docs = [
-            {
-                "name": "system_boot_alert",
-                "description": "Post the system booted message to telegram and slack",
-                "condition": "event == 'system_boot'",
-                "action": "send-alerts",
-                "message": "Neo-Stack Booted"
-            }
-        ]
-    
-    for doc in initial_docs:
-        existing_id = await redis_client.hget("docs:index", doc["name"])
-        if not existing_id:
-            new_id = await redis_client.incr("doc:counter")
-            doc_id = str(new_id)
-            doc["id"] = doc_id
-            await redis_client.set(f"doc:{doc_id}", json.dumps(doc))
-            await redis_client.hset("docs:index", doc["name"], doc_id)
-            logger.info(f"Created initial document '{doc['name']}' with ID {doc_id}")
-            
-            # Fire alert if this is a boot-alert doc
-            if doc.get("action") == "send-alerts" and ALERTS_AVAILABLE:
-                params = doc.get("params", {})
-                msg = params.get("message", "System booted")
-                channels = params.get("channels", None)
-                await send_alert(msg, channels)
-                logger.info(f"Boot alert sent: {msg}")
-        else:
-            logger.info(f"Initial document '{doc['name']}' already exists with ID {existing_id}")
+        logger.info(f"Seed rule '{name}' for service '{service}' already exists. Skipping.")
+
 
 async def load_env_to_redis():
+    """Load .env file into Redis under config/messaging:* keys."""
     env_path = os.getenv("ENV_FILE_PATH", ".env")
     if not os.path.exists(env_path):
-        logger.warning(f"{env_path} file not found. Skipping boot-time load.")
+        logger.warning(f"{env_path} not found. Skipping boot-time config load.")
         return
-        
+
     config = dotenv_values(env_path)
     if not config:
         logger.info("No configurations found to load during boot.")
         return
-        
+
     try:
         async with redis_client.pipeline(transaction=True) as pipe:
             for key, value in config.items():
                 if value is not None:
                     pipe.set(f"config/messaging:{key}", str(value))
             await pipe.execute()
-        logger.info(f"Successfully loaded {len(config)} keys from {env_path} into Redis at boot.")
+        logger.info(f"Loaded {len(config)} keys from {env_path} into Redis.")
     except Exception as e:
-        logger.error(f"Error loading configurations to Redis at boot: {e}")
+        logger.error(f"Error loading config to Redis: {e}")
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Load env on startup
     await load_env_to_redis()
-    # Load initial documents
-    await load_initial_docs()
+    await load_seed_rules()
     yield
-    # Clean up on shutdown
     await redis_client.close()
 
+
 app = FastAPI(title="Configurator", lifespan=lifespan, docs_url="/swagger", redoc_url="/redoc")
+
+
+# ─────────────────────────────────────────────
+# Config endpoints
+# ─────────────────────────────────────────────
 
 class ConfigPayload(BaseModel):
     configs: Optional[Dict[str, str]] = None
 
-@app.get("/load")
+
+@app.get("/config")
 async def get_config():
-    """
-    Retrieves all configurations from Redis under config/messaging keys.
-    """
+    """Retrieve all configurations from Redis."""
     try:
         keys = await redis_client.keys("config/messaging:*")
         if not keys:
             return {"status": "success", "data": {}}
-            
         values = await redis_client.mget(keys)
-        config_data = {k.replace("config/messaging:", ""): v for k, v in zip(keys, values)}
-        
-        return {"status": "success", "data": config_data}
+        data = {k.replace("config/messaging:", ""): v for k, v in zip(keys, values)}
+        return {"status": "success", "data": data}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
-@app.post("/load")
+
+@app.post("/config")
 async def load_config(payload: Optional[ConfigPayload] = None):
-    """
-    Reads .env or provided JSON payload and adds its content to Redis under config keys asynchronously.
-    """
+    """Load .env or provided key-value pairs into Redis config."""
     config = {}
     if payload and payload.configs:
         config = payload.configs
@@ -136,103 +119,104 @@ async def load_config(payload: Optional[ConfigPayload] = None):
         if not os.path.exists(env_path):
             raise HTTPException(status_code=404, detail=".env file not found")
         config = dotenv_values(env_path)
-    
+
     if not config:
         return {"status": "success", "message": "No configurations found to load"}
 
     try:
-        # Load into Redis asynchronously
         async with redis_client.pipeline(transaction=True) as pipe:
             for key, value in config.items():
                 if value is not None:
-                    # Storing with a 'config/messaging:' prefix
                     pipe.set(f"config/messaging:{key}", str(value))
             await pipe.execute()
-            
         return {
-            "status": "success", 
+            "status": "success",
             "message": "Configuration loaded successfully",
             "keys_loaded": list(config.keys())
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
-@app.post("/doc")
-async def upsert_doc(doc: Dict[str, Any]):
-    doc_id = doc.get("id")
-    
-    if not doc_id:
-        # Create new document
-        new_id = await redis_client.incr("doc:counter")
-        doc_id = str(new_id)
-        doc["id"] = doc_id
-        
-        await redis_client.set(f"doc:{doc_id}", json.dumps(doc))
-        
-        if "name" in doc and doc["name"]:
-            await redis_client.hset("docs:index", doc["name"], doc_id)
-            
-        return {"id": doc_id, "status": "created", **doc}
-    else:
-        # Upsert document
-        doc_id = str(doc_id)
-        existing_doc_str = await redis_client.get(f"doc:{doc_id}")
-        
-        if existing_doc_str:
-            existing_doc = json.loads(existing_doc_str)
-        else:
-            existing_doc = {"id": doc_id}
-            
-        old_name = existing_doc.get("name")
-        
-        # Merge new fields
-        for k, v in doc.items():
-            if k == "id":
-                continue
+
+# ─────────────────────────────────────────────
+# Rules endpoints  →  /rules/{service}/...
+# ─────────────────────────────────────────────
+
+@app.get("/rules/{service}")
+async def list_rules(service: str):
+    """List all rules for a specific microservice."""
+    names = await redis_client.smembers(f"rules:{service}")
+    if not names:
+        return []
+
+    keys = [f"rule:{service}:{name}" for name in names]
+    values = await redis_client.mget(keys)
+    rules = [json.loads(v) for v in values if v]
+    return rules
+
+
+@app.get("/rules/{service}/{name}")
+async def get_rule(service: str, name: str):
+    """Get a specific rule by service and name."""
+    rule_str = await redis_client.get(f"rule:{service}:{name}")
+    if not rule_str:
+        raise HTTPException(status_code=404, detail=f"Rule '{name}' not found for service '{service}'")
+    return json.loads(rule_str)
+
+
+@app.post("/rules/{service}")
+async def create_rule(service: str, rule: Dict[str, Any]):
+    """Create a new rule for a service. Rule must include a 'name' field."""
+    name = rule.get("name")
+    if not name:
+        raise HTTPException(status_code=400, detail="Rule must have a 'name' field")
+
+    rule["service"] = service
+    key = f"rule:{service}:{name}"
+
+    existing = await redis_client.get(key)
+    if existing:
+        raise HTTPException(status_code=409, detail=f"Rule '{name}' already exists. Use PUT to update.")
+
+    await redis_client.set(key, json.dumps(rule))
+    await redis_client.sadd(f"rules:{service}", name)
+    return {"status": "created", "service": service, **rule}
+
+
+@app.put("/rules/{service}/{name}")
+async def upsert_rule(service: str, name: str, rule: Dict[str, Any]):
+    """Create or update a rule. Merges fields — set a field to '' to remove it."""
+    rule["service"] = service
+    rule["name"] = name
+    key = f"rule:{service}:{name}"
+
+    existing_str = await redis_client.get(key)
+    if existing_str:
+        existing = json.loads(existing_str)
+        # Merge: remove keys with empty string value
+        for k, v in rule.items():
             if v == "":
-                existing_doc.pop(k, None)
+                existing.pop(k, None)
             else:
-                existing_doc[k] = v
-                
-        await redis_client.set(f"doc:{doc_id}", json.dumps(existing_doc))
-        
-        new_name = existing_doc.get("name")
-        
-        # Update index if name changed
-        if old_name != new_name:
-            if old_name:
-                await redis_client.hdel("docs:index", old_name)
-            if new_name:
-                await redis_client.hset("docs:index", new_name, doc_id)
-        elif new_name and not old_name:
-            await redis_client.hset("docs:index", new_name, doc_id)
-            
-        return {"id": doc_id, "status": "updated", **existing_doc}
+                existing[k] = v
+        rule = existing
+        status = "updated"
+    else:
+        status = "created"
 
-@app.get("/doc/{doc_id}")
-async def get_doc(doc_id: str):
-    doc_str = await redis_client.get(f"doc:{doc_id}")
-    if not doc_str:
-        raise HTTPException(status_code=404, detail="Document not found")
-    return json.loads(doc_str)
+    await redis_client.set(key, json.dumps(rule))
+    await redis_client.sadd(f"rules:{service}", name)
+    return {"status": status, "service": service, **rule}
 
-@app.get("/docs")
-async def list_docs():
-    index = await redis_client.hgetall("docs:index")
-    # index is {name: id}
-    return [{"id": v, "name": k} for k, v in index.items()]
 
-@app.delete("/doc/{doc_id}")
-async def delete_doc(doc_id: str):
-    doc_str = await redis_client.get(f"doc:{doc_id}")
-    if not doc_str:
-        raise HTTPException(status_code=404, detail="Document not found")
-        
-    doc = json.loads(doc_str)
-    name = doc.get("name")
-    
-    await redis_client.delete(f"doc:{doc_id}")
-    if name:
-        await redis_client.hdel("docs:index", name)
-        
-    return {"status": "deleted", "id": doc_id}
+@app.delete("/rules/{service}/{name}")
+async def delete_rule(service: str, name: str):
+    """Delete a rule by service and name."""
+    key = f"rule:{service}:{name}"
+    existing = await redis_client.get(key)
+    if not existing:
+        raise HTTPException(status_code=404, detail=f"Rule '{name}' not found for service '{service}'")
+
+    await redis_client.delete(key)
+    await redis_client.srem(f"rules:{service}", name)
+    return {"status": "deleted", "service": service, "name": name}
