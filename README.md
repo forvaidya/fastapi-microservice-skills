@@ -561,6 +561,136 @@ redis-cli -h localhost -p 6380 KEYS "*"
 
 ---
 
+## Managing Rules: Complete CRUD Guide
+
+Once the stack is running, manage rules via the Configurator API:
+
+### CREATE a Rule
+
+#### Service-Scoped Rule
+```bash
+curl -X POST http://localhost:8002/rules/payment-service \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "high_value_transaction_alert",
+    "description": "Alert on high-value transactions",
+    "trigger": {"event": "payment_processed"},
+    "condition": "amount > 50000",
+    "action": "send-alerts",
+    "params": {
+      "message": "⚠️ High-value transaction detected: ${amount}",
+      "channels": ["slack", "telegram"]
+    }
+  }'
+```
+
+#### Global Rule (executes on ALL services)
+```bash
+curl -X POST http://localhost:8002/rules/\* \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "system_health_monitor",
+    "service": "*",
+    "description": "Monitor health across all services",
+    "trigger": {"event": "health_check_failed"},
+    "condition": "status == \"unhealthy\"",
+    "action": "send-alerts",
+    "params": {
+      "message": "🚨 Service health check failed",
+      "channels": ["slack"]
+    }
+  }'
+```
+
+### READ Rules
+
+#### List all rules for a service
+```bash
+curl http://localhost:8002/rules/payment-service | jq .
+```
+
+#### Get a specific rule
+```bash
+curl http://localhost:8002/rules/payment-service/high_value_transaction_alert | jq .
+```
+
+#### List global rules
+```bash
+curl http://localhost:8002/rules/\* | jq .
+```
+
+### UPDATE a Rule
+
+Modify an existing rule (merge fields):
+
+```bash
+curl -X PUT http://localhost:8002/rules/payment-service/high_value_transaction_alert \
+  -H "Content-Type: application/json" \
+  -d '{
+    "condition": "amount > 100000",
+    "params": {
+      "message": "⚠️ Very high-value transaction: ${amount}",
+      "channels": ["slack", "telegram", "email"]
+    }
+  }'
+```
+
+### DELETE a Rule
+
+Remove a rule (no longer executes):
+
+```bash
+curl -X DELETE http://localhost:8002/rules/payment-service/high_value_transaction_alert
+```
+
+### Verify Rules Are Working
+
+#### Check logs
+```bash
+# See rule execution
+docker logs aletrs-telegram-slack-payment-service-1 -f | grep "Rule\|executed"
+
+# See real-time Pub/Sub updates
+docker logs aletrs-telegram-slack-payment-service-1 -f | grep "Rule change received"
+```
+
+#### Manually trigger an event
+```bash
+curl -X POST http://localhost:8003/run-rules \
+  -H "Content-Type: application/json" \
+  -d '{
+    "event": "payment_processed",
+    "context": {"amount": 75000}
+  }'
+```
+
+#### Check Redis storage
+```bash
+# View all payment-service rules
+docker exec aletrs-telegram-slack-redis-1 redis-cli -p 6379 KEYS "rule:payment-service:*"
+
+# View a specific rule
+docker exec aletrs-telegram-slack-redis-1 redis-cli -p 6379 GET "rule:payment-service:high_value_transaction_alert" | jq .
+
+# View global rules
+docker exec aletrs-telegram-slack-redis-1 redis-cli -p 6379 KEYS "rule:*:*"
+```
+
+#### Check Pub/Sub channels
+```bash
+# Verify services are listening
+docker exec aletrs-telegram-slack-redis-1 redis-cli -p 6379 PUBSUB CHANNELS
+```
+
+### Interactive API Documentation
+
+Open the Swagger UI for interactive testing:
+```
+http://localhost:8002/swagger
+```
+
+---
+
 ## Configuration Management: Stored in Redis
 
 ### Where Config Lives
