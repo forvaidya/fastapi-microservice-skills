@@ -164,6 +164,14 @@ async def get_rule(service: str, name: str):
     return json.loads(rule_str)
 
 
+async def notify_service(service: str, event: str, rule_name: str):
+    """Publish a rule change notification to the service's pub/sub channel."""
+    channel = f"rules:{service}:changes"
+    message = json.dumps({"event": event, "service": service, "rule": rule_name})
+    await redis_client.publish(channel, message)
+    logger.info(f"Published rule change to '{channel}': {event} → {rule_name}")
+
+
 @app.post("/rules/{service}")
 async def create_rule(service: str, rule: Dict[str, Any]):
     """Create a new rule for a service. Rule must include a 'name' field."""
@@ -180,6 +188,7 @@ async def create_rule(service: str, rule: Dict[str, Any]):
 
     await redis_client.set(key, json.dumps(rule))
     await redis_client.sadd(f"rules:{service}", name)
+    await notify_service(service, "rule_created", name)
     return {"status": "created", "service": service, **rule}
 
 
@@ -193,7 +202,6 @@ async def upsert_rule(service: str, name: str, rule: Dict[str, Any]):
     existing_str = await redis_client.get(key)
     if existing_str:
         existing = json.loads(existing_str)
-        # Merge: remove keys with empty string value
         for k, v in rule.items():
             if v == "":
                 existing.pop(k, None)
@@ -206,6 +214,7 @@ async def upsert_rule(service: str, name: str, rule: Dict[str, Any]):
 
     await redis_client.set(key, json.dumps(rule))
     await redis_client.sadd(f"rules:{service}", name)
+    await notify_service(service, f"rule_{status}", name)
     return {"status": status, "service": service, **rule}
 
 
@@ -219,4 +228,5 @@ async def delete_rule(service: str, name: str):
 
     await redis_client.delete(key)
     await redis_client.srem(f"rules:{service}", name)
+    await notify_service(service, "rule_deleted", name)
     return {"status": "deleted", "service": service, "name": name}

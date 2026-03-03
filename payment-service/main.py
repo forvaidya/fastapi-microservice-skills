@@ -1,9 +1,12 @@
 import os
 import json
 import logging
+import asyncio
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
+from pydantic import BaseModel
 from dotenv import load_dotenv
+from typing import Any
 import httpx
 import redis.asyncio as redis
 
@@ -22,6 +25,9 @@ REDIS_PORT = int(os.getenv("REDIS_PORT", 6379))
 
 redis_client = redis.Redis(host=REDIS_HOST, port=REDIS_PORT, decode_responses=True)
 
+# In-memory rules cache
+_rules_cache: list = []
+
 
 # ─────────────────────────────────────────────
 # Register actions this service can handle
@@ -38,13 +44,50 @@ async def action_log(message: str, level: str = "info", **kwargs):
     return {"logged": True}
 
 
+@register("freeze-account")
+async def action_freeze_account(account_id: str, reason: str = "suspicious activity", notify: bool = True, **kwargs):
+    """
+    Imaginary action: freezes a customer account and optionally alerts the team.
+    In real life this would call a DB or internal API.
+    """
+    logger.warning(f"[FREEZE] Account '{account_id}' frozen. Reason: {reason}")
+    # Imaginary DB call
+    logger.info(f"[FREEZE] → calling internal /accounts/{account_id}/freeze")
+    logger.info(f"[FREEZE] → audit log written")
+
+    if notify:
+        await send_alert(
+            f"🚨 Account Frozen\nAccount: {account_id}\nReason: {reason}",
+            channels=["slack", "telegram"]
+        )
+
+    return {"action": "freeze-account", "account_id": account_id, "frozen": True, "notified": notify}
+
+
+@register("refund-payment")
+async def action_refund_payment(payment_id: str, amount: float, reason: str = "customer request", **kwargs):
+    """
+    Imaginary action: issues a refund for a payment.
+    """
+    logger.info(f"[REFUND] Processing refund for payment '{payment_id}', amount={amount}, reason={reason}")
+    # Imaginary payment gateway call
+    logger.info(f"[REFUND] → calling payment gateway refund API")
+    logger.info(f"[REFUND] → refund_id=REF-{payment_id[:6].upper()} issued")
+
+    await send_alert(
+        f"💸 Refund Issued\nPayment: {payment_id}\nAmount: ${amount}\nReason: {reason}",
+        channels=["slack"]
+    )
+    return {"action": "refund-payment", "payment_id": payment_id, "amount": amount, "refund_issued": True}
+
+
 # ─────────────────────────────────────────────
 # Boot: fetch and execute own rules
 # ─────────────────────────────────────────────
 
-async def fetch_and_run_rules(event: str, context: dict = {}):
-    """Fetch rules for this service from configurator and execute matching ones."""
-    context["event"] = event
+async def reload_rules():
+    """Fetch latest rules from configurator and update in-memory cache."""
+    global _rules_cache
     try:
         async with httpx.AsyncClient() as client:
             response = await client.get(
@@ -52,12 +95,17 @@ async def fetch_and_run_rules(event: str, context: dict = {}):
                 timeout=5.0
             )
             response.raise_for_status()
-            rules = response.json()
+            _rules_cache = response.json()
+            logger.info(f"Rules cache updated: {len(_rules_cache)} rule(s) loaded")
     except Exception as e:
         logger.warning(f"Could not fetch rules from configurator: {e}")
-        return
 
-    logger.info(f"Fetched {len(rules)} rule(s) for '{SERVICE_NAME}'")
+
+async def fetch_and_run_rules(event: str, context: dict = {}):
+    """Evaluate cached rules for the given event context."""
+    context["event"] = event
+    rules = _rules_cache
+    logger.info(f"Evaluating {len(rules)} rule(s) for event='{event}'")
 
     for rule in rules:
         condition = rule.get("condition", "False")
@@ -71,11 +119,38 @@ async def fetch_and_run_rules(event: str, context: dict = {}):
             logger.error(f"Error executing rule '{rule.get('name')}': {e}")
 
 
+async def watch_rule_changes():
+    """Subscribe to Redis pub/sub and reload rules when configurator pushes changes."""
+    channel = f"rules:{SERVICE_NAME}:changes"
+    pubsub_client = redis.Redis(host=REDIS_HOST, port=REDIS_PORT, decode_responses=True)
+    pubsub = pubsub_client.pubsub()
+    await pubsub.subscribe(channel)
+    logger.info(f"Subscribed to rule change notifications on '{channel}'")
+
+    try:
+        async for message in pubsub.listen():
+            if message["type"] == "message":
+                data = json.loads(message["data"])
+                logger.info(f"Rule change received: {data['event']} → '{data['rule']}'")
+                await reload_rules()
+    except asyncio.CancelledError:
+        logger.info("Rule watcher shutting down.")
+    finally:
+        await pubsub.unsubscribe(channel)
+        await pubsub_client.close()
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     logger.info(f"Starting {SERVICE_NAME}...")
+    # Load rules into cache
+    await reload_rules()
+    # Run boot-time rules
     await fetch_and_run_rules(event="system_boot")
+    # Start background watcher for rule changes
+    watcher_task = asyncio.create_task(watch_rule_changes())
     yield
+    watcher_task.cancel()
     await redis_client.close()
 
 
@@ -86,6 +161,18 @@ app = FastAPI(title="Payment Service", lifespan=lifespan)
 # Endpoints
 # ─────────────────────────────────────────────
 
+class EventPayload(BaseModel):
+    event: str
+    context: dict[str, Any] = {}
+
+
 @app.get("/health")
 async def health():
     return {"service": SERVICE_NAME, "status": "ok"}
+
+
+@app.post("/run-rules")
+async def run_rules(payload: EventPayload):
+    """Manually trigger rule evaluation for a given event and context."""
+    await fetch_and_run_rules(event=payload.event, context=payload.context)
+    return {"status": "ok", "event": payload.event, "context": payload.context}
